@@ -17,6 +17,7 @@ import datetime as dt
 import io
 import json
 import math
+import os
 import sys
 import time
 
@@ -177,8 +178,10 @@ def main(argv):
         print('  run %s incomplete, trying previous' % run)
     if not res:
         raise SystemExit('no complete MEPS run found')
-    with open(a.out, 'w', encoding='utf-8') as f:
+    tmp = a.out + '.tmp'                     # atomic: a cut mid-write must not ship a half file
+    with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(res, f, separators=(',', ':'))
+    os.replace(tmp, a.out)
     print('wrote %s: run=%s %d frames' % (a.out, res['run'], len(res['times'])))
     return 0
 

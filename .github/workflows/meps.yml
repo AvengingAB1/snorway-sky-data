@@ -30,6 +30,12 @@ concurrency:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
   SITE: https://avengingab1.github.io/snorway-sky-data
+  # Job time budget (extract/budget_run.sh): seconds kept free so the new cloud grid always deploys.
+  DEPLOY_RESERVE_S: '240'      # archive + preserve + Pages deploy (+ its one retry); normally < 1 min
+  CARRY_S: '180'               # carry-forward after the cloud extract; normally < 10 s
+  STATIONS_RESERVE_S: '600'    # left for the station fetch when wind/precip is slow; it takes 8-9 min
+  PYTHONUNBUFFERED: '1'        # live logs: a slow step shows how far it got
+  PYTHONFAULTHANDLER: '1'      # a budget cut (SIGABRT) prints where Python was stuck
 
 jobs:
   build-and-deploy:
@@ -39,6 +45,10 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      # Must stay the first step; 45 = timeout-minutes above (minus 30 s for job set-up).
+      - name: Start the job time budget
+        run: echo "JOB_END=$(( $(date +%s) + 45 * 60 - 30 ))" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v5
 
       - uses: actions/setup-python@v6
@@ -55,15 +65,26 @@ jobs:
         run: |
           mkdir -p _site
           touch _site/.nojekyll
-          CURRENT_RUN=$(curl -sf "$SITE/meps_latest.json" | python3 -c "import sys,json; print(json.load(sys.stdin).get('run',''))" 2>/dev/null || echo "")
+          CURRENT_RUN=$(curl -sf --max-time 120 "$SITE/meps_latest.json" | python3 -c "import sys,json; print(json.load(sys.stdin).get('run',''))" 2>/dev/null || echo "")
           echo "published run: '$CURRENT_RUN'"
           SKIP_ARG=""
+          SKIP_RUN=""
           if [ "${{ inputs.force }}" != "true" ] && [ -n "$CURRENT_RUN" ]; then
             SKIP_ARG="--skip-if-run $CURRENT_RUN"
+            SKIP_RUN="$CURRENT_RUN"
           fi
           set +e
-          (cd extract && python extract_meps.py --out ../_site/meps_latest.json $SKIP_ARG)
+          (cd extract && bash budget_run.sh "MEPS cloud extract" $(( DEPLOY_RESERVE_S + CARRY_S )) 86400 python extract_meps.py --out ../_site/meps_latest.json $SKIP_ARG)
           rc=$?
+          # 124 = cut by the time budget (a THREDDS read stuck): handled like an outage - keep the published
+          # run with a warning, or fail once that run is older than STALE_HOURS (forced run: fail).
+          if [ $rc -eq 124 ]; then
+            rm -f _site/meps_latest.json _site/meps_latest.json.tmp
+            (cd extract && python -c 'import sys, extract_meps as M; sys.exit(M.outage(sys.argv[1] or None, "cloud extract cut by the time budget"))' "$SKIP_RUN")
+            rc=$?
+            if [ $rc -eq 4 ]; then echo "skip=true" >> $GITHUB_OUTPUT; exit 0; fi
+            exit $rc
+          fi
           set -e
           if [ $rc -eq 3 ]; then echo "skip=true" >> $GITHUB_OUTPUT; exit 0; fi
           # 4 = thredds.met.no not answering at all: skip this cycle (published data stays), the
@@ -78,24 +99,24 @@ jobs:
         if: steps.clouds.outputs.skip != 'true'
         continue-on-error: true
         run: |
-          python extract/carry_forward.py --new _site/meps_latest.json --prev-url "$SITE/meps_latest.json" --hours 30
+          bash extract/budget_run.sh "carry-forward" "$DEPLOY_RESERVE_S" "$CARRY_S" python extract/carry_forward.py --new _site/meps_latest.json --prev-url "$SITE/meps_latest.json" --hours 30
           ls -lh _site
 
+      # Optional layers: a cut or failure keeps the previous files (Preserve step); the new clouds still deploy.
       - name: Render MEPS wind/precip overlays
         if: steps.clouds.outputs.skip != 'true'
         continue-on-error: true
         run: |
-          (cd extract && python extract_meps_elements.py --out ../_site/elements_latest.json) || true
+          (cd extract && bash budget_run.sh "wind/precip render" $(( DEPLOY_RESERVE_S + STATIONS_RESERVE_S )) 86400 python extract_meps_elements.py --out ../_site/elements_latest.json) || true
           ls -lh _site
 
       - name: Fetch Locationforecast station forecasts
         if: steps.clouds.outputs.skip != 'true'
         continue-on-error: true
         # api.met.no 503 back-offs can stretch this past the job limit and cancel the CLOUD deploy (4 Nov 2026);
-        # cap it - a cut-short fetch keeps the previous stations via the Preserve step below.
-        timeout-minutes: 22
+        # capped at 22 min and by the job budget - a cut-short fetch keeps the previous stations via the Preserve step below.
         run: |
-          (cd extract && python extract_stations_metno.py --out ../_site/stations.json) || true
+          (cd extract && bash budget_run.sh "station fetch" "$DEPLOY_RESERVE_S" 1320 python extract_stations_metno.py --out ../_site/stations.json) || true
           ls -lh _site
 
       # Pages deploys REPLACE the whole site: copy back anything this run didn't produce.
@@ -103,6 +124,7 @@ jobs:
       # (the photoreal is re-rendered from these for webcam comparison). Never blocks the feed.
       - name: Archive new forecast files (verification)
         continue-on-error: true
+        timeout-minutes: 2           # inside DEPLOY_RESERVE_S; normally a few seconds
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -119,6 +141,7 @@ jobs:
       - name: Preserve elements + stations + meteo from current deploy
         if: steps.clouds.outputs.skip != 'true'
         run: |
+          rm -f _site/*.tmp                # half-written file of a step that was cut
           for f in meps_latest.json elements_latest.json stations.json stations_peaks.json stations_grid.json meteo_latest.json ecmwf_latest.json ecmwf_elements_latest.json; do
             if [ ! -f "_site/$f" ]; then
               curl -sf "$SITE/$f" -o "_site/$f.tmp" && mv "_site/$f.tmp" "_site/$f" && echo "preserved $f" || { rm -f "_site/$f.tmp"; echo "no existing $f"; }
